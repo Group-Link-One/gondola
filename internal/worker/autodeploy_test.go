@@ -534,3 +534,124 @@ func TestProcessAutoDeploy_NoExecutorConfigured(t *testing.T) {
 		t.Fatalf("executor was unexpectedly called %d times", got)
 	}
 }
+
+type fakeAncestry struct {
+	ancestors map[[2]string]bool
+	err       error
+}
+
+func (f fakeAncestry) IsAncestor(_, ancestorSHA, descendantSHA string) (bool, error) {
+	return f.ancestors[[2]string{ancestorSHA, descendantSHA}], f.err
+}
+
+func TestShouldAutoDeploy_OlderCommitRegisteredLateSkipped(t *testing.T) {
+	f := newAutoDeployFixture(t, config.RepoConfig{
+		Type:              "application",
+		Branch:            "main",
+		Environments:      []string{"staging", "prod"},
+		AutoDeployStaging: true,
+	})
+	f.scheduler.ancestry = fakeAncestry{ancestors: map[[2]string]bool{{"sha-parent", "sha-child"}: true}}
+
+	child := f.createBuild("main", "sha-child", "v2")
+	f.createDeployment(child, domain.EnvStaging)
+	parent := f.createBuild("main", "sha-parent", "v1")
+
+	reason, ok := f.scheduler.shouldAutoDeploy(parent, domain.EnvStaging)
+	if ok {
+		t.Fatal("expected out-of-order older build to be skipped")
+	}
+	if reason == "" {
+		t.Fatal("expected a skip reason")
+	}
+}
+
+func TestShouldAutoDeploy_NewerCommitAllowedWithAncestry(t *testing.T) {
+	f := newAutoDeployFixture(t, config.RepoConfig{
+		Type:              "application",
+		Branch:            "main",
+		Environments:      []string{"staging", "prod"},
+		AutoDeployStaging: true,
+	})
+	f.scheduler.ancestry = fakeAncestry{ancestors: map[[2]string]bool{{"sha-parent", "sha-child"}: true}}
+
+	parent := f.createBuild("main", "sha-parent", "v1")
+	f.createDeployment(parent, domain.EnvStaging)
+	child := f.createBuild("main", "sha-child", "v2")
+
+	if reason, ok := f.scheduler.shouldAutoDeploy(child, domain.EnvStaging); !ok {
+		t.Fatalf("expected newer build allowed, got reason=%q", reason)
+	}
+}
+
+func TestShouldAutoDeploy_AncestryErrorDoesNotBlock(t *testing.T) {
+	f := newAutoDeployFixture(t, config.RepoConfig{
+		Type:              "application",
+		Branch:            "main",
+		Environments:      []string{"staging", "prod"},
+		AutoDeployStaging: true,
+	})
+	f.scheduler.ancestry = fakeAncestry{err: fmt.Errorf("object not found")}
+
+	prev := f.createBuild("main", "sha-a", "v1")
+	f.createDeployment(prev, domain.EnvStaging)
+	next := f.createBuild("main", "sha-b", "v2")
+
+	if reason, ok := f.scheduler.shouldAutoDeploy(next, domain.EnvStaging); !ok {
+		t.Fatalf("expected deploy allowed on ancestry error, got reason=%q", reason)
+	}
+}
+
+// pushingExecutor records a pushed deployment only after release is closed, like a slow git push.
+type pushingExecutor struct {
+	f       *autoDeployFixture
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	calls   []int64
+}
+
+func (p *pushingExecutor) PerformDeployment(buildID int64, env domain.Environment, _ string) (*domain.Deployment, error) {
+	p.mu.Lock()
+	p.calls = append(p.calls, buildID)
+	first := len(p.calls) == 1
+	p.mu.Unlock()
+	if first {
+		close(p.started)
+		<-p.release
+	}
+	b, _ := p.f.builds.GetByID(buildID)
+	p.f.createDeployment(b, env)
+	return &domain.Deployment{BuildID: buildID, Environment: env}, nil
+}
+
+func TestProcessAutoDeploy_OlderBuildWaitsForInFlightNewerDeploy(t *testing.T) {
+	f := newAutoDeployFixture(t, config.RepoConfig{
+		Type:              "application",
+		Branch:            "main",
+		Environments:      []string{"staging"},
+		AutoDeployStaging: true,
+	})
+	f.scheduler.ancestry = fakeAncestry{ancestors: map[[2]string]bool{{"sha-parent", "sha-child"}: true}}
+	exec := &pushingExecutor{f: f, started: make(chan struct{}), release: make(chan struct{})}
+	f.scheduler.SetDeployExecutor(exec)
+
+	child := f.createBuild("main", "sha-child", "v2")
+	parent := f.createBuild("main", "sha-parent", "v1")
+	task := func(b *domain.Build) Task {
+		return Task{Type: TaskTypeAutoDeploy, BuildID: b.ID, AppName: b.AppName, Environment: domain.EnvStaging}
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() { defer wg.Done(); f.scheduler.processAutoDeploy(task(child)) }()
+	<-exec.started
+	go func() { defer wg.Done(); f.scheduler.processAutoDeploy(task(parent)) }()
+	time.Sleep(50 * time.Millisecond)
+	close(exec.release)
+	wg.Wait()
+
+	if len(exec.calls) != 1 || exec.calls[0] != child.ID {
+		t.Fatalf("expected only the newer build deployed, got calls=%v", exec.calls)
+	}
+}

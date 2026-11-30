@@ -77,6 +77,7 @@ type Scheduler struct {
 	config             *config.Config
 	llmAnalyzer        *llm.ChangelogAnalyzer
 	changelogExtractor *git.ChangelogExtractor
+	ancestry           commitAncestry
 	webhookNotifier    *notifier.WebhookNotifier
 	webhookBaseURL     string
 	deployExecutor     DeployExecutor
@@ -86,6 +87,11 @@ type Scheduler struct {
 	mu                 sync.RWMutex
 	running            map[string]*runningEntry // Track queued/running tasks: dedup + live snapshot
 	workers            int
+	deployLocks        sync.Map // app|env -> *sync.Mutex
+}
+
+type commitAncestry interface {
+	IsAncestor(repoID, ancestorSHA, descendantSHA string) (bool, error)
 }
 
 // runningEntry is the internal bookkeeping for one in-flight task. queuedAt is
@@ -172,6 +178,9 @@ func NewScheduler(cfg SchedulerConfig) *Scheduler {
 		cancel:             cancel,
 		running:            make(map[string]*runningEntry),
 		workers:            workers,
+	}
+	if cfg.ChangelogExtractor != nil {
+		s.ancestry = cfg.ChangelogExtractor
 	}
 
 	// Start worker goroutines
@@ -321,6 +330,11 @@ func (s *Scheduler) processAutoDeploy(task Task) {
 		env = domain.EnvStaging
 	}
 
+	// The skip check reads only pushed deployments, so a concurrent deploy of a newer build must finish first.
+	lock := s.deployLock(build.AppName, env)
+	lock.Lock()
+	defer lock.Unlock()
+
 	reason, ok := s.shouldAutoDeploy(build, env)
 	if !ok {
 		log.Printf("[AutoDeploy] Skipping build %d (%s → %s): %s", build.ID, build.AppName, env, reason)
@@ -408,6 +422,15 @@ func (s *Scheduler) shouldAutoDeploy(build *domain.Build, env domain.Environment
 		// No-op deploy — same commit already there.
 		if prevDeploy.CommitSHA == build.CommitSHA {
 			return "build already deployed to " + string(env), false
+		}
+		// Builds can register out of order (an [express build] of a child commit finishes first).
+		if s.ancestry != nil && prevDeploy.CommitSHA != "" {
+			older, err := s.ancestry.IsAncestor(build.SourceRepo, build.CommitSHA, prevDeploy.CommitSHA)
+			if err != nil {
+				log.Printf("[AutoDeploy] Ancestry check %s..%s failed, not blocking: %v", build.CommitSHA, prevDeploy.CommitSHA, err)
+			} else if older {
+				return fmt.Sprintf("commit %s is an ancestor of the deployed %s (build registered out of order)", shortSHA(build.CommitSHA), shortSHA(prevDeploy.CommitSHA)), false
+			}
 		}
 	}
 
@@ -877,4 +900,16 @@ func (s *Scheduler) taskKey(task Task) string {
 		return fmt.Sprintf("%s:%d", task.Type, task.BuildID)
 	}
 	return fmt.Sprintf("%s:%s:%s:%s", task.Type, task.RepoID, task.FromSHA, task.ToSHA)
+}
+
+func (s *Scheduler) deployLock(app string, env domain.Environment) *sync.Mutex {
+	m, _ := s.deployLocks.LoadOrStore(app+"|"+string(env), &sync.Mutex{})
+	return m.(*sync.Mutex)
+}
+
+func shortSHA(sha string) string {
+	if len(sha) > 9 {
+		return sha[:9]
+	}
+	return sha
 }

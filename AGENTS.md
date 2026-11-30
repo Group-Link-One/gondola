@@ -665,6 +665,8 @@ Auto-deploy is now **chained onto** the analysis task instead of racing it:
 
 Both terminal deployment payloads carry `analysis_status`, so a receiver can tell "no risk data because analysis failed" from "no risk data because none was requested".
 
+**Out-of-order builds**: `processAutoDeploy` holds a per-`(app, env)` mutex across `shouldAutoDeploy` and `PerformDeployment`, and `shouldAutoDeploy` skips a build whose commit is a git ancestor of the deployed one. Without the lock, an older build's check could pass while a newer deploy was still pushing (only `pushed` rows are visible), and the older build would land on top.
+
 **When touching this**: the invariant is *exactly one webhook per build on the happy path, and never zero*. `internal/worker/analysis_webhook_test.go` asserts it by reading the queue rows directly, since that queue is the delivery order.
 
 ## Environment Reset Gate
@@ -824,6 +826,7 @@ A deploy is allowed only when **both** halves pass: the environment
   - `EnvResetsHandler.authorize`: a session (rather than the per-reset token) must pass both checks for the reset's `(app, environment)`
   - `/api/v1/auth/users/*` and `/api/v1/auth/groups/*`: admin-only via `RequireRole("admin")`
   - `DELETE /api/v1/apps/:name`: admin-only
+  - `DELETE /api/v1/admin/builds/:id`: admin-only, hard delete that also drops the build's deployment rows; `409` when the build is live in any env, reached prod/newprod more than 24h ago, or backs an env reset (Admin tab, "Danger zone")
   - Memory writes (`POST`/`DELETE /api/v1/memory/*`): `RequireRole("deployer")`; reads stay open to viewers
   - `UpdateUser`: rejects self-downgrade (admin cannot strip their own admin role; recovery via another admin or root-key/SQLite break-glass)
 - **Database**: `users.role` column (`CHECK IN ('admin','deployer','viewer')`, default `'admin'`), `users.allowed_environments` / `users.allowed_apps` / `users.denied_apps` nullable JSON arrays, plus `app_groups` and `user_app_groups`

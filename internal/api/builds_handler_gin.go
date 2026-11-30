@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -752,4 +753,40 @@ func classifyStoreError(err error) (int, string) {
 
 	// Default to internal server error
 	return http.StatusInternalServerError, "failed to create resource"
+}
+
+// DeleteBuild handles DELETE /api/v1/admin/builds/:id. See BuildStore.Delete for what can go.
+func (h *BuildsHandler) DeleteBuild(c *gin.Context) {
+	id, err := strconv.ParseInt(c.Param("id"), 10, 64)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid build id"})
+		return
+	}
+	build, err := h.buildStore.GetByID(id)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to get build"})
+		return
+	}
+	if build == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "build not found"})
+		return
+	}
+
+	deleted, err := h.buildStore.Delete(id, time.Now())
+	if errors.Is(err, store.ErrBuildReferenced) || errors.Is(err, store.ErrBuildCurrentlyDeployed) {
+		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		return
+	}
+	if err != nil {
+		log.Printf("[BuildsHandler] Delete build %d failed: %v", id, err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete build"})
+		return
+	}
+	if !deleted {
+		c.JSON(http.StatusNotFound, gin.H{"error": "build not found"})
+		return
+	}
+
+	log.Printf("[BuildsHandler] Build %d (%s:%s, %s) deleted by %s", id, build.AppName, build.ImageTag, build.CommitSHA, c.GetString("username"))
+	c.JSON(http.StatusOK, gin.H{"data": gin.H{"id": id, "app_name": build.AppName, "image_tag": build.ImageTag}})
 }

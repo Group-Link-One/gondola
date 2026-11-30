@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -485,4 +486,115 @@ func (s *BuildStore) CountByAnalysisStatus() (map[string]int, error) {
 	counts["never"] = never
 
 	return counts, nil
+}
+
+// ErrBuildReferenced means the build backs history that must stay: a prod deploy older than BuildDeleteProdWindow or an env reset.
+var ErrBuildReferenced = errors.New("build is referenced by deployment history")
+
+// ErrBuildCurrentlyDeployed means the build is what some environment runs right now.
+var ErrBuildCurrentlyDeployed = errors.New("build is currently deployed")
+
+// BuildDeleteProdWindow is how long a prod deploy of a build can still be erased with it.
+const BuildDeleteProdWindow = 24 * time.Hour
+
+// Delete removes a build plus its non-prod deployments and prod deployments younger than BuildDeleteProdWindow.
+// Returns false when no such build exists.
+func (s *BuildStore) Delete(id int64, now time.Time) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, fmt.Errorf("begin: %w", err)
+	}
+	defer tx.Rollback()
+
+	var buildPrev sql.NullInt64
+	if err := tx.QueryRow(`SELECT previous_build_id FROM builds WHERE id = ?`, id).Scan(&buildPrev); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, fmt.Errorf("load build: %w", err)
+	}
+
+	var liveEnvs []string
+	rows, err := tx.Query(`SELECT environment FROM current_deployments WHERE build_id = ?`, id)
+	if err != nil {
+		return false, fmt.Errorf("current deployments: %w", err)
+	}
+	for rows.Next() {
+		var env string
+		if err := rows.Scan(&env); err != nil {
+			rows.Close()
+			return false, err
+		}
+		liveEnvs = append(liveEnvs, env)
+	}
+	rows.Close()
+	if len(liveEnvs) > 0 {
+		return false, fmt.Errorf("%w on %s", ErrBuildCurrentlyDeployed, strings.Join(liveEnvs, ", "))
+	}
+
+	var resets int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM env_resets WHERE build_id = ?`, id).Scan(&resets); err != nil {
+		return false, fmt.Errorf("count env resets: %w", err)
+	}
+	if resets > 0 {
+		return false, fmt.Errorf("%w (%d env resets)", ErrBuildReferenced, resets)
+	}
+
+	type dep struct {
+		id   int64
+		env  string
+		prev sql.NullInt64
+		at   time.Time
+	}
+	var deps []dep
+	rows, err = tx.Query(`SELECT id, environment, previous_build_id, deployed_at FROM deployments WHERE build_id = ? ORDER BY deployed_at, id`, id)
+	if err != nil {
+		return false, fmt.Errorf("load deployments: %w", err)
+	}
+	for rows.Next() {
+		var d dep
+		if err := rows.Scan(&d.id, &d.env, &d.prev, &d.at); err != nil {
+			rows.Close()
+			return false, err
+		}
+		deps = append(deps, d)
+	}
+	rows.Close()
+	for _, d := range deps {
+		isProd := d.env == string(domain.EnvProd) || d.env == string(domain.EnvNewProd)
+		if isProd && now.Sub(d.at) >= BuildDeleteProdWindow {
+			return false, fmt.Errorf("%w (deployed to %s at %s)", ErrBuildReferenced, d.env, d.at.UTC().Format(time.RFC3339))
+		}
+	}
+
+	// The next deploy in the same env now diffs against what ran before this build.
+	for _, d := range deps {
+		if _, err := tx.Exec(`UPDATE deployments SET previous_build_id = ? WHERE previous_build_id = ? AND environment = ?`, d.prev, id, d.env); err != nil {
+			return false, fmt.Errorf("repoint deployments: %w", err)
+		}
+		if _, err := tx.Exec(`UPDATE env_resets SET deployment_id = NULL WHERE deployment_id = ?`, d.id); err != nil {
+			return false, fmt.Errorf("clear env reset deployment: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM deployments WHERE id = ?`, d.id); err != nil {
+			return false, fmt.Errorf("delete deployment: %w", err)
+		}
+	}
+
+	// Foreign keys are off, so soft references are cleared by hand.
+	if _, err := tx.Exec(`UPDATE deployments SET previous_build_id = NULL WHERE previous_build_id = ?`, id); err != nil {
+		return false, fmt.Errorf("clear deployments previous_build_id: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE env_resets SET previous_build_id = NULL WHERE previous_build_id = ?`, id); err != nil {
+		return false, fmt.Errorf("clear env resets previous_build_id: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE builds SET previous_build_id = ? WHERE previous_build_id = ?`, buildPrev, id); err != nil {
+		return false, fmt.Errorf("repoint previous_build_id: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE memory_suggestions SET build_id = NULL WHERE build_id = ?`, id); err != nil {
+		return false, fmt.Errorf("clear memory suggestions: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM builds WHERE id = ?`, id); err != nil {
+		return false, fmt.Errorf("delete build: %w", err)
+	}
+	return true, tx.Commit()
 }

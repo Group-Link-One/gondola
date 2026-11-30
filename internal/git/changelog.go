@@ -39,6 +39,30 @@ func (e *ChangelogExtractor) ResolveCommit(repoID, sha string) (string, error) {
 	return hash.String(), nil
 }
 
+// IsAncestor reports whether ancestorSHA is reachable from descendantSHA.
+func (e *ChangelogExtractor) IsAncestor(repoID, ancestorSHA, descendantSHA string) (bool, error) {
+	repo, err := e.manager.OpenRepo(repoID)
+	if err != nil {
+		return false, fmt.Errorf("failed to open repo %s: %w", repoID, err)
+	}
+	resolve := func(sha string) (*object.Commit, error) {
+		hash, err := repo.ResolveRevision(plumbing.Revision(sha))
+		if err != nil {
+			return nil, fmt.Errorf("resolve %s: %w", sha, err)
+		}
+		return repo.CommitObject(*hash)
+	}
+	ancestor, err := resolve(ancestorSHA)
+	if err != nil {
+		return false, err
+	}
+	descendant, err := resolve(descendantSHA)
+	if err != nil {
+		return false, err
+	}
+	return ancestor.IsAncestor(descendant)
+}
+
 // ExtractChangelog extracts commits between two SHAs from a repository.
 // sourcePaths filters commits to only those touching files matching any of the given prefixes.
 // If sourcePaths is nil/empty, all commits are included.

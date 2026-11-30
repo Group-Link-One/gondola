@@ -18,6 +18,7 @@ let state = {
     adminConfig: null,      // full config from /admin/config
     webhooks: [],           // webhook deliveries from /admin/webhooks
     webhookRetrying: new Set(), // webhook IDs currently being retried
+    danger: { open: false, buildId: '', build: null, busy: false, error: null, notice: null },
     discovered: { apps: [], skipped: [], lastScannedAt: null }, // ArgoCD auto-discovery
     discoverScanning: false, // true while POST /admin/repos/discover is in flight
     discoverError: null,     // last discovery error (string) or null
@@ -121,7 +122,7 @@ function userCanDeployApp(appName, user) {
 
 // Inputs renderApp() refocuses after a re-render. Their value is rebuilt from
 // `state`, so only the caret needs restoring.
-const RESTORABLE_INPUTS = ['dash-filter', 'mem-content', 'mem-summary'];
+const RESTORABLE_INPUTS = ['dash-filter', 'mem-content', 'mem-summary', 'danger-build-id'];
 
 // Polling interval (5 seconds)
 const POLLING_INTERVAL = 5000;
@@ -3087,7 +3088,110 @@ function renderAdmin() {
                 </table>
             `}
         </div>
+
+        ${renderDangerZone()}
     `;
+}
+
+function renderDangerZone() {
+    const d = state.danger;
+    const b = d.build;
+    const deploys = b?.all_deployments || [];
+    return `
+        <div class="card danger-zone" style="margin-top: 16px;">
+            <div class="card-header" style="cursor: pointer;" onclick="toggleDangerZone()">
+                <div class="card-title">${d.open ? '▾' : '▸'} Danger zone</div>
+            </div>
+            ${!d.open ? '' : `
+                <div style="padding: 16px;">
+                    <div style="font-size: 13px; font-weight: 600; margin-bottom: 4px;">Delete build</div>
+                    <div style="font-size: 12px; color: #8b949e; margin-bottom: 10px;">
+                        Permanently removes a build (e.g. registered by mistake or out of order) together with its deployment records.
+                        Blocked while the build is live in any environment, or if it reached prod more than 24h ago.
+                    </div>
+                    <form onsubmit="lookupDangerBuild(event)" style="display: flex; gap: 8px; align-items: center;">
+                        <input type="text" id="danger-build-id" inputmode="numeric" placeholder="Build ID"
+                               value="${escapeAttr(d.buildId)}" oninput="state.danger.buildId = this.value"
+                               style="width: 140px; padding: 6px 10px;">
+                        <button type="submit" class="btn-small secondary" ${d.busy ? 'disabled' : ''}>Look up</button>
+                    </form>
+                    ${d.error ? `<div class="danger-msg danger-err">${escapeHtml(d.error)}</div>` : ''}
+                    ${d.notice ? `<div class="danger-msg danger-ok">${escapeHtml(d.notice)}</div>` : ''}
+                    ${!b ? '' : `
+                        <div class="danger-build">
+                            <div><strong>#${b.id}</strong> · ${escapeHtml(b.app_name)} · <span style="font-family: monospace;">${escapeHtml(b.image_tag)}</span></div>
+                            <div style="color: #8b949e; font-size: 12px; margin-top: 4px;">
+                                ${escapeHtml(b.branch)} · <span style="font-family: monospace;">${escapeHtml((b.commit_sha || '').slice(0, 9))}</span>
+                                · built ${dateSpan(b.built_at)}${b.built_by ? ' by ' + escapeHtml(b.built_by) : ''}
+                            </div>
+                            ${deploys.length > 0
+                                ? `<div style="color: #8b949e; font-size: 12px; margin-top: 4px;">Deployment records on ${deploys.map(x => escapeHtml(x.environment)).join(', ')} are deleted with it.</div>`
+                                : ''}
+                            <button class="btn-small btn-danger" style="margin-top: 10px;" onclick="deleteDangerBuild()" ${d.busy ? 'disabled' : ''}>Delete build #${b.id}</button>
+                        </div>
+                    `}
+                </div>
+            `}
+        </div>
+    `;
+}
+
+function toggleDangerZone() {
+    state.danger.open = !state.danger.open;
+    renderApp();
+}
+
+async function lookupDangerBuild(event) {
+    event.preventDefault();
+    const d = state.danger;
+    const id = parseInt(d.buildId, 10);
+    Object.assign(d, { build: null, error: null, notice: null });
+    if (!id) {
+        d.error = 'Enter a numeric build ID';
+        renderApp();
+        return;
+    }
+    d.busy = true;
+    renderApp();
+    try {
+        const data = await api(`/builds/${id}`);
+        d.build = data.data;
+    } catch (err) {
+        d.error = err.message;
+    } finally {
+        d.busy = false;
+        renderApp();
+    }
+}
+
+async function deleteDangerBuild() {
+    const d = state.danger;
+    const b = d.build;
+    if (!b) return;
+    const typed = prompt(`This permanently deletes build #${b.id} (${b.app_name}:${b.image_tag}).\nType the image tag to confirm:`);
+    if (typed === null) return;
+    if (typed.trim() !== b.image_tag) {
+        d.error = 'Image tag did not match; nothing deleted.';
+        renderApp();
+        return;
+    }
+    d.busy = true;
+    d.error = null;
+    renderApp();
+    try {
+        await api(`/admin/builds/${b.id}`, { method: 'DELETE' });
+        for (const bucket of [state.buildsByApp[b.app_name], state.experimentBuildsByApp[b.app_name]]) {
+            if (!bucket?.items) continue;
+            bucket.items = bucket.items.filter(x => x.id !== b.id);
+            if (bucket.itemsById) delete bucket.itemsById[b.id];
+        }
+        Object.assign(d, { build: null, buildId: '', notice: `Deleted build #${b.id} (${b.app_name}:${b.image_tag}).` });
+    } catch (err) {
+        d.error = err.message;
+    } finally {
+        d.busy = false;
+        renderApp();
+    }
 }
 
 function renderDiscoveryCard() {

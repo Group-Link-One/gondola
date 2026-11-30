@@ -149,3 +149,30 @@ func TestCalculateDiff_EnvVarsPastTheRawDiffCap(t *testing.T) {
 		t.Fatalf("got %v, want [NEW_SECRET]", d.envVarsAdded)
 	}
 }
+
+func TestIsAncestor(t *testing.T) {
+	reposDir := t.TempDir()
+	repoDir := filepath.Join(reposDir, "anc")
+	repo, err := git.PlainInit(repoDir, false)
+	if err != nil {
+		t.Fatalf("init: %v", err)
+	}
+	parent := commitFile(t, repo, repoDir, "a", "a").Hash.String()
+	child := commitFile(t, repo, repoDir, "b", "b").Hash.String()
+
+	mgr, err := NewManager(reposDir, "", "t", "t@t")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := NewChangelogExtractor(mgr)
+
+	if ok, err := e.IsAncestor("anc", parent, child); err != nil || !ok {
+		t.Fatalf("parent should be ancestor of child: ok=%v err=%v", ok, err)
+	}
+	if ok, err := e.IsAncestor("anc", child, parent); err != nil || ok {
+		t.Fatalf("child must not be ancestor of parent: ok=%v err=%v", ok, err)
+	}
+	if _, err := e.IsAncestor("anc", "deadbeef", child); err == nil {
+		t.Fatal("expected error for unknown sha")
+	}
+}

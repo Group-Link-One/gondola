@@ -313,6 +313,8 @@ func NewRouter(cfg *RouterConfig) *gin.Engine {
 		admin.POST("/repos/discover", discoveryHandler.Refresh)
 		admin.GET("/repos/discovered", discoveryHandler.List)
 
+		admin.DELETE("/builds/:id", buildsHandler.DeleteBuild)
+
 		// LLM connectivity test (admin-only).
 		// Sends a small prompt to the configured provider and returns the raw
 		// response so operators can verify the integration end-to-end without
